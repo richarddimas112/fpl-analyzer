@@ -233,7 +233,7 @@ def render_tab_team_strength(fpl_data, players_df, fdr_summary, fixtures_data=No
             ),
             "Kemudahan Jadwal (%)": st.column_config.ProgressColumn(
                 "Jadwal (%)",
-                help="Tingkat kemudahan jadwal 3 pertandingan ke depan (FDR3 ternormalisasi).",
+                help="Rata-rata gabungan Diff Attack dan Diff Defense dari 5 laga mendatang (dinormalisasi 0-100%, tanpa penyesuaian venue).",
                 min_value=0,
                 max_value=100,
                 format="%.1f%%",
@@ -338,7 +338,7 @@ def render_tab_team_strength(fpl_data, players_df, fdr_summary, fixtures_data=No
                     clicked_club = filtered_teams.iloc[row_idx]['Klub']
                     st.session_state['selected_deepdive_club'] = clicked_club
 
-        st.caption("💡 *Formula Indeks Kekuatan: 20% Metrik Serangan (xG & Gol) + 20% Pertahanan (xGC, GC, & CS) + 15% Efisiensi Poin Pemain + 30% Official EPL Strength + 15% Kemudahan Jadwal (FDR3).*")
+        st.caption("💡 *Formula Indeks Kekuatan: 20% Metrik Serangan (xG & Gol) + 20% Pertahanan (xGC, GC, & CS) + 15% Efisiensi Poin Pemain + 30% Official EPL Strength + 15% Kemudahan Jadwal (Diff Attack & Diff Defense 5 Laga).*")
 
         # 4. Interactive Visualizations & Deep-Dive for Teams
         st.markdown("---")
