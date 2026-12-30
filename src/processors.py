@@ -298,14 +298,18 @@ def collect_team_match_metrics(elements, fixtures_data, histories_by_player_id=N
             continue
         home_id, away_id = int(fixture['team_h']), int(fixture['team_a'])
         home_score, away_score = int(fixture['team_h_score']), int(fixture['team_a_score'])
-        for team_id, opponent_score, goals_for in (
-            (home_id, away_score, home_score),
-            (away_id, home_score, away_score),
+        kickoff_time = fixture.get('kickoff_time') or ''
+        for team_id, opp_id, is_home, opponent_score, goals_for in (
+            (home_id, away_id, True, away_score, home_score),
+            (away_id, home_id, False, home_score, away_score),
         ):
             team_fixture_rows[(team_id, fixture_id)] = {
                 'team_id': team_id,
+                'opponent_id': opp_id,
+                'is_home': is_home,
                 'fixture_id': fixture_id,
                 'gw': int(gw),
+                'kickoff_time': kickoff_time,
                 'xg': 0.0,
                 'xgc': 0.0,
                 'goals_for': goals_for,
@@ -737,6 +741,180 @@ def calculate_team_strength_analysis(_fpl_data, players_df, fdr_summary, fixture
             
     df_teams['Kategori Tim'] = df_teams['Indeks Kekuatan'].apply(assign_tier)
     return df_teams
+
+
+@st.cache_data(ttl=3600)
+def calculate_team_recent_form(_fpl_data, df_teams, fixtures_data, last_n=5):
+    """
+    Hitung kekuatan form tiap tim dari N laga selesai terakhir (default 5):
+    - 40% Serangan (60% xG/laga + 40% Gol/laga)
+    - 40% Pertahanan (40% xGC/laga invert + 35% Kebobolan/laga invert + 25% Clean Sheet Rate)
+    - 20% Hasil (PPG: Menang 3, Seri 1, Kalah 0)
+    Seluruh metrik disesuaikan dengan kekuatan lawan (multiplier 0.70x - 1.35x relatif rata-rata liga).
+    """
+    if df_teams is None or df_teams.empty or not fixtures_data:
+        return pd.DataFrame()
+
+    team_match_rows = collect_team_match_metrics(
+        _fpl_data.get('elements', []) if _fpl_data else [],
+        fixtures_data,
+    )
+    if not team_match_rows:
+        return pd.DataFrame()
+
+    # Lookup profil kekuatan musim berjalan tiap klub
+    att_map = dict(zip(df_teams['team_id'].astype(int), df_teams['Skor Serangan'].astype(float)))
+    def_map = dict(zip(df_teams['team_id'].astype(int), df_teams['Skor Pertahanan'].astype(float)))
+    ovr_map = dict(zip(df_teams['team_id'].astype(int), df_teams['Indeks Kekuatan'].astype(float)))
+    name_map = dict(zip(df_teams['team_id'].astype(int), df_teams['Klub'].astype(str)))
+    code_map = dict(zip(df_teams['team_id'].astype(int), df_teams['Kode'].astype(str)))
+
+    mean_att = float(np.mean(list(att_map.values()))) if att_map else 50.0
+    mean_def = float(np.mean(list(def_map.values()))) if def_map else 50.0
+    mean_ovr = float(np.mean(list(ovr_map.values()))) if ovr_map else 50.0
+
+    rows_by_team = {}
+    for row in team_match_rows:
+        tid = int(row['team_id'])
+        rows_by_team.setdefault(tid, []).append(row)
+
+    records = []
+    for t_id in df_teams['team_id'].astype(int):
+        matches = sorted(
+            rows_by_team.get(t_id, []),
+            key=lambda r: (int(r.get('gw', 0)), str(r.get('kickoff_time') or ''), int(r.get('fixture_id', 0)))
+        )
+        recent = matches[-int(last_n):] if last_n > 0 else matches
+        n = len(recent)
+        if n == 0:
+            continue
+
+        wins = draws = losses = 0
+        gf_sum = ga_sum = cs_sum = pts_sum = 0
+        xg_sum = xgc_sum = 0.0
+        adj_xg_sum = adj_gf_sum = adj_xgc_sum = adj_ga_sum = adj_cs_sum = adj_pts_sum = 0.0
+        opp_ovrs = []
+        result_tokens = []
+        opp_labels = []
+
+        for r in recent:
+            gf = int(r['goals_for'])
+            ga = int(r['goals_against'])
+            xg = float(r['xg'])
+            xgc = float(r['xgc'])
+            cs = float(r['clean_sheet'])
+            opp_id = int(r.get('opponent_id', 0) or 0)
+            is_home = bool(r.get('is_home', True))
+
+            if gf > ga:
+                pts = 3.0
+                wins += 1
+                result_tokens.append("W")
+            elif gf == ga:
+                pts = 1.0
+                draws += 1
+                result_tokens.append("D")
+            else:
+                pts = 0.0
+                losses += 1
+                result_tokens.append("L")
+
+            opp_att = float(att_map.get(opp_id, mean_att))
+            opp_def = float(def_map.get(opp_id, mean_def))
+            opp_ovr = float(ovr_map.get(opp_id, mean_ovr))
+            opp_ovrs.append(opp_ovr)
+            opp_code = code_map.get(opp_id, str(opp_id))
+            opp_labels.append(f"{opp_code}({'H' if is_home else 'A'})")
+
+            # Opponent-adjusted multipliers centered at 1.0 (bounded 0.70 - 1.35)
+            att_mult = float(np.clip(1.0 + 0.35 * ((opp_def - mean_def) / 50.0), 0.70, 1.35))
+            def_mult = float(np.clip(1.0 + 0.35 * ((opp_att - mean_att) / 50.0), 0.70, 1.35))
+            pts_mult = float(np.clip(1.0 + 0.35 * ((opp_ovr - mean_ovr) / 50.0), 0.70, 1.35))
+
+            gf_sum += gf
+            ga_sum += ga
+            cs_sum += int(cs)
+            pts_sum += int(pts)
+            xg_sum += xg
+            xgc_sum += xgc
+
+            adj_xg_sum += xg * att_mult
+            adj_gf_sum += gf * att_mult
+            adj_xgc_sum += xgc / def_mult
+            adj_ga_sum += ga / def_mult
+            adj_cs_sum += cs * def_mult
+            adj_pts_sum += pts * pts_mult
+
+        baseline_perf = 0.50 * float(att_map.get(t_id, 50.0)) + 0.50 * float(def_map.get(t_id, 50.0))
+
+        records.append({
+            'team_id': t_id,
+            'Klub': name_map.get(t_id, f"Team {t_id}"),
+            'Kode': code_map.get(t_id, str(t_id)),
+            'Jumlah Laga': n,
+            'Rekor (W-D-L)': f"{wins}-{draws}-{losses}",
+            'Tren Hasil': " ".join(result_tokens),
+            'PPG': round(pts_sum / n, 2),
+            'GF': gf_sum,
+            'GA': ga_sum,
+            'GF - GA': f"{gf_sum} - {ga_sum}",
+            'xG': round(xg_sum, 2),
+            'xGC': round(xgc_sum, 2),
+            'xG - xGC': f"{xg_sum:.1f} - {xgc_sum:.1f}",
+            'Clean Sheet': cs_sum,
+            'Avg Kekuatan Lawan': round(float(np.mean(opp_ovrs)), 1),
+            'Daftar Lawan': ", ".join(opp_labels),
+            '_adj_xg_pm': adj_xg_sum / n,
+            '_adj_gf_pm': adj_gf_sum / n,
+            '_adj_xgc_pm': adj_xgc_sum / n,
+            '_adj_ga_pm': adj_ga_sum / n,
+            '_adj_cs_rate': adj_cs_sum / n,
+            '_adj_ppg': adj_pts_sum / n,
+            '_baseline_perf': baseline_perf,
+        })
+
+    df_form = pd.DataFrame(records)
+    if df_form.empty:
+        return df_form
+
+    def min_max_scale(series, invert=False):
+        mn, mx = series.min(), series.max()
+        if mx == mn:
+            return pd.Series(50.0, index=series.index).where(series.notna(), 50.0)
+        scaled = (series - mn) / (mx - mn) * 100.0
+        scaled = (100.0 - scaled) if invert else scaled
+        return scaled.fillna(50.0)
+
+    att_l5m = (
+        0.60 * min_max_scale(df_form['_adj_xg_pm']) +
+        0.40 * min_max_scale(df_form['_adj_gf_pm'])
+    ).round(1)
+    def_l5m = (
+        0.40 * min_max_scale(df_form['_adj_xgc_pm'], invert=True) +
+        0.35 * min_max_scale(df_form['_adj_ga_pm'], invert=True) +
+        0.25 * min_max_scale(df_form['_adj_cs_rate'])
+    ).round(1)
+    res_l5m = min_max_scale(df_form['_adj_ppg']).round(1)
+    form_score = (0.40 * att_l5m + 0.40 * def_l5m + 0.20 * res_l5m).round(1)
+
+    df_form['Skor Serangan L5M'] = att_l5m
+    df_form['Skor Pertahanan L5M'] = def_l5m
+    df_form['Skor Hasil L5M'] = res_l5m
+    df_form['Skor Form L5M'] = form_score
+    df_form['Δ vs Musim'] = (form_score - df_form['_baseline_perf']).round(1)
+
+    def assign_form_status(score):
+        if score >= 65.0:
+            return "🔥 Sedang Kuat"
+        if score >= 40.0:
+            return "⚖️ Stabil"
+        return "❄️ Sedang Lemah"
+
+    df_form['Status Form'] = df_form['Skor Form L5M'].apply(assign_form_status)
+    df_form = df_form.drop(columns=[c for c in df_form.columns if c.startswith('_')])
+    df_form = df_form.sort_values(by='Skor Form L5M', ascending=False).reset_index(drop=True)
+    df_form.insert(0, 'Peringkat', range(1, len(df_form) + 1))
+    return df_form
 
 @st.cache_data(ttl=3600)
 def compute_all_l5m_option_b_features(elements, target_gw_by_player, histories_by_player_id=None):
