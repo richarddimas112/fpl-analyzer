@@ -8,7 +8,7 @@ import streamlit.components.v1 as components
 import textwrap
 import plotly.express as px
 import plotly.graph_objects as go
-from src.processors import calculate_team_strength_analysis
+from src.processors import calculate_team_strength_analysis, calculate_team_recent_form
 from src.api import (
     get_football_data_api_key,
     get_football_data_team_id,
@@ -344,8 +344,9 @@ def render_tab_team_strength(fpl_data, players_df, fdr_summary, fixtures_data=No
         st.markdown("---")
         st.markdown("##### 📊 Visualisasi Perbandingan & Analisis Klub")
 
-        v_tab4, v_tab1, v_tab2, v_tab3, v_tab5 = st.tabs([
+        v_tab4, v_tab6, v_tab1, v_tab2, v_tab3, v_tab5 = st.tabs([
             "🔍 Club Deep Dive",
+            "🔥 Form 5 Laga",
             "📊 Team Comparison",
             "⚔️ Attack vs Defense",
             "💰 Squad Value",
@@ -1641,6 +1642,193 @@ def render_tab_team_strength(fpl_data, players_df, fdr_summary, fixtures_data=No
                     "- **Risiko Rotasi & Pembagian Poin:** Kurang ideal untuk dijadikan kapten permanen karena gol dan bonus points kerap terbagi ke beberapa pemain.\n"
                     "- **Stabilitas Tim:** Tim lebih tahan banting terhadap cedera satu pemain kunci karena sistem tim berjalan secara kolektif."
                 )
+
+        # TAB 6: FORM 5 LAGA TERAKHIR (OPPONENT-ADJUSTED)
+        with v_tab6:
+            st.markdown("##### 🔥 Form Tim 5 Laga Terakhir (Disesuaikan Kekuatan Lawan)")
+            st.caption(
+                "Mengidentifikasi tim yang sedang **kuat** dan **lemah** dalam 5 laga selesai terakhir: "
+                "**40% Serangan** (60% xG + 40% Gol) + **40% Pertahanan** (40% xGC + 35% Kebobolan + 25% Clean Sheet) + "
+                "**20% Hasil (PPG)**. Seluruh metrik disesuaikan dengan kekuatan lawan (multiplier `0.70x – 1.35x` relatif rata-rata liga)."
+            )
+
+            df_form = calculate_team_recent_form(fpl_data, df_teams, fixtures_data, last_n=5)
+
+            if df_form.empty:
+                st.info("Belum ada data pertandingan selesai yang cukup untuk menghitung Form 5 Laga.")
+            else:
+                top_form = df_form.iloc[0]
+                bot_form = df_form.iloc[-1]
+                top_att_form = df_form.sort_values(by='Skor Serangan L5M', ascending=False).iloc[0]
+                top_def_form = df_form.sort_values(by='Skor Pertahanan L5M', ascending=False).iloc[0]
+
+                fk1, fk2, fk3, fk4 = st.columns(4)
+                with fk1:
+                    st.metric(
+                        "🔥 Terkuat L5M",
+                        f"{top_form['Klub']}",
+                        f"Skor {top_form['Skor Form L5M']:.1f} · {top_form['Rekor (W-D-L)']}"
+                    )
+                with fk2:
+                    st.metric(
+                        "⚔️ Serangan Terpanas L5M",
+                        f"{top_att_form['Klub']}",
+                        f"Skor {top_att_form['Skor Serangan L5M']:.1f} · {top_att_form['GF']} Gol ({top_att_form['xG']:.1f} xG)"
+                    )
+                with fk3:
+                    st.metric(
+                        "🛡️ Pertahanan Terkokoh L5M",
+                        f"{top_def_form['Klub']}",
+                        f"Skor {top_def_form['Skor Pertahanan L5M']:.1f} · {top_def_form['GA']} GA ({top_def_form['Clean Sheet']} CS)"
+                    )
+                with fk4:
+                    st.metric(
+                        "❄️ Terlemah L5M",
+                        f"{bot_form['Klub']}",
+                        f"Skor {bot_form['Skor Form L5M']:.1f} · {bot_form['Rekor (W-D-L)']}",
+                        delta_color="inverse"
+                    )
+
+                st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
+                ch_col1, ch_col2 = st.columns(2)
+
+                with ch_col1:
+                    top5 = df_form.head(5).copy()
+                    top5['Kelompok'] = 'Top 5 Terkuat'
+                    bot5 = df_form.tail(5).copy()
+                    bot5 = bot5[~bot5['team_id'].isin(top5['team_id'])]
+                    bot5['Kelompok'] = 'Bottom 5 Terlemah'
+                    df_tb = pd.concat([top5, bot5], ignore_index=True).sort_values(by='Skor Form L5M', ascending=True)
+
+                    fig_tb = px.bar(
+                        df_tb,
+                        x='Skor Form L5M',
+                        y='Klub',
+                        orientation='h',
+                        color='Kelompok',
+                        color_discrete_map={'Top 5 Terkuat': '#10b981', 'Bottom 5 Terlemah': '#ef4444'},
+                        text='Skor Form L5M',
+                        hover_data=['Rekor (W-D-L)', 'Tren Hasil', 'GF - GA', 'xG - xGC', 'Avg Kekuatan Lawan'],
+                        title='Top 5 Terkuat vs Bottom 5 Terlemah (Form L5M)'
+                    )
+                    fig_tb.update_traces(texttemplate='%{text:.1f}', textposition='outside')
+                    fig_tb.update_layout(
+                        xaxis_range=[0, 108],
+                        xaxis_title='Skor Form L5M (0–100)',
+                        yaxis_title='',
+                        legend_title='',
+                        height=380,
+                        margin=dict(l=10, r=20, t=42, b=20),
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        plot_bgcolor='rgba(0,0,0,0)',
+                    )
+                    st.plotly_chart(fig_tb, use_container_width=True)
+
+                with ch_col2:
+                    df_q = df_form.copy()
+                    df_q['Ukuran Titik'] = df_q['Skor Form L5M'].clip(lower=18.0)
+                    fig_q = px.scatter(
+                        df_q,
+                        x='Skor Serangan L5M',
+                        y='Skor Pertahanan L5M',
+                        text='Kode',
+                        color='Status Form',
+                        size='Ukuran Titik',
+                        size_max=22,
+                        color_discrete_map={
+                            '🔥 Sedang Kuat': '#10b981',
+                            '⚖️ Stabil': '#f59e0b',
+                            '❄️ Sedang Lemah': '#ef4444',
+                        },
+                        hover_name='Klub',
+                        hover_data={'Ukuran Titik': False, 'Skor Form L5M': True, 'Rekor (W-D-L)': True, 'Tren Hasil': True, 'GF - GA': True, 'xG - xGC': True, 'Avg Kekuatan Lawan': True},
+                        title='Kuadran Serangan vs Pertahanan (5 Laga Terakhir)'
+                    )
+                    fig_q.add_hline(y=50, line_dash='dash', line_color='#94a3b8', opacity=0.6)
+                    fig_q.add_vline(x=50, line_dash='dash', line_color='#94a3b8', opacity=0.6)
+                    fig_q.update_traces(textposition='top center', textfont=dict(size=10))
+                    fig_q.update_layout(
+                        xaxis_range=[-5, 108],
+                        yaxis_range=[-5, 108],
+                        xaxis_title='Skor Serangan L5M (Adj)',
+                        yaxis_title='Skor Pertahanan L5M (Adj)',
+                        legend_title='',
+                        height=380,
+                        margin=dict(l=10, r=20, t=42, b=20),
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        plot_bgcolor='rgba(0,0,0,0)',
+                    )
+                    st.plotly_chart(fig_q, use_container_width=True)
+
+                st.markdown("###### 📋 Tabel Peringkat Form 5 Laga Terakhir")
+                form_cols = [
+                    'Peringkat', 'Klub', 'Status Form', 'Skor Form L5M', 'Δ vs Musim',
+                    'Skor Serangan L5M', 'Skor Pertahanan L5M', 'Skor Hasil L5M',
+                    'Rekor (W-D-L)', 'Tren Hasil', 'PPG', 'GF - GA', 'xG - xGC',
+                    'Clean Sheet', 'Avg Kekuatan Lawan', 'Daftar Lawan'
+                ]
+                st.dataframe(
+                    df_form[form_cols],
+                    use_container_width=True,
+                    hide_index=True,
+                    height=520,
+                    column_config={
+                        "Peringkat": st.column_config.NumberColumn("#", width="small"),
+                        "Klub": st.column_config.TextColumn("Klub", pinned=True, width="medium"),
+                        "Status Form": st.column_config.TextColumn("Status", width="medium"),
+                        "Skor Form L5M": st.column_config.ProgressColumn(
+                            "Form L5M",
+                            min_value=0,
+                            max_value=100,
+                            format="%.1f",
+                            width="medium",
+                            help="40% Serangan L5M + 40% Pertahanan L5M + 20% Hasil (PPG), seluruhnya disesuaikan kekuatan lawan."
+                        ),
+                        "Δ vs Musim": st.column_config.NumberColumn(
+                            "Δ vs Musim",
+                            format="%+.1f",
+                            width="small",
+                            help="Selisih Skor Form L5M terhadap rata-rata (Skor Serangan & Pertahanan) musim berjalan."
+                        ),
+                        "Skor Serangan L5M": st.column_config.ProgressColumn(
+                            "Serang L5M",
+                            min_value=0,
+                            max_value=100,
+                            format="%.1f",
+                            width="small"
+                        ),
+                        "Skor Pertahanan L5M": st.column_config.ProgressColumn(
+                            "Bertahan L5M",
+                            min_value=0,
+                            max_value=100,
+                            format="%.1f",
+                            width="small"
+                        ),
+                        "Skor Hasil L5M": st.column_config.NumberColumn(
+                            "Hasil L5M",
+                            format="%.1f",
+                            width="small",
+                            help="Skor PPG 5 laga terakhir setelah penyesuaian kekuatan lawan (0–100)."
+                        ),
+                        "Tren Hasil": st.column_config.TextColumn(
+                            "Tren (Lama→Baru)",
+                            width="small",
+                            help="Urutan hasil 5 laga terakhir dari paling lama ke paling baru."
+                        ),
+                        "PPG": st.column_config.NumberColumn("PPG", format="%.2f", width="small", help="Poin per laga aktual (tanpa penyesuaian lawan)."),
+                        "Clean Sheet": st.column_config.NumberColumn("CS", format="%d", width="small"),
+                        "Avg Kekuatan Lawan": st.column_config.NumberColumn(
+                            "Rata2 Lawan",
+                            format="%.1f",
+                            width="small",
+                            help="Rata-rata Indeks Kekuatan lawan yang dihadapi dalam 5 laga terakhir."
+                        ),
+                        "Daftar Lawan": st.column_config.TextColumn(
+                            "5 Lawan Terakhir",
+                            width="large",
+                            help="Urutan lawan dari yang paling lama hingga laga terbaru (H = Home, A = Away)."
+                        ),
+                    }
+                )
     else:
         st.warning("Data tim tidak tersedia.")
-
