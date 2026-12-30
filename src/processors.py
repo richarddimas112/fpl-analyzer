@@ -659,8 +659,7 @@ def calculate_team_strength_analysis(_fpl_data, players_df, fdr_summary, fixture
         # neutral rather than as the best/worst team due to a synthetic zero.
         return scaled.fillna(50.0)
 
-    # Rate metrics avoid rewarding teams for having played more fixtures.
-    att_score = 0.6 * min_max_scale(df_teams['xG per Match (Smoothed)']) + 0.4 * min_max_scale(df_teams['Gol per Match (Smoothed)'])
+    att_score = (0.6 * min_max_scale(df_teams['xG per Match (Smoothed)']) + 0.4 * min_max_scale(df_teams['Gol per Match (Smoothed)'])).round(1)
     xgc_metric = 'xGC per Match (Smoothed)'
     gc_metric = 'Kebobolan per Match (Smoothed)'
     cs_metric = 'Clean Sheet Rate (Smoothed %)'
@@ -669,18 +668,62 @@ def calculate_team_strength_analysis(_fpl_data, players_df, fdr_summary, fixture
         0.40 * min_max_scale(df_teams[xgc_metric], invert=True) +
         0.35 * min_max_scale(df_teams[gc_metric], invert=True) +
         0.25 * min_max_scale(df_teams[cs_metric])
-    )
+    ).round(1)
     pts_score = 0.6 * min_max_scale(df_teams['Rata-rata Poin Pemain']) + 0.4 * min_max_scale(df_teams['Total Poin Skuad'])
-    fdr_score = min_max_scale(df_teams['FDR3'], invert=True)
+
+    # Kemudahan Jadwal (%) berbasis rata-rata Diff Attack & Diff Defense 5 laga mendatang
+    # (konsisten dengan rumus sub-tab Attack & Defense Diff tanpa penyesuaian venue).
+    att_by_team = dict(zip(df_teams['team_id'].astype(int), att_score.astype(float)))
+    def_by_team = dict(zip(df_teams['team_id'].astype(int), def_score.astype(float)))
+
+    upcoming_fixtures = [
+        fixture for fixture in (fixtures_data or [])
+        if fixture.get('event') is not None
+        and fixture.get('team_h') is not None
+        and fixture.get('team_a') is not None
+        and not fixture.get('finished')
+        and not fixture.get('finished_provisional')
+        and not fixture.get('started')
+    ]
+    upcoming_fixtures.sort(
+        key=lambda f: (int(f.get('event') or 0), f.get('kickoff_time') or '', int(f.get('id') or 0))
+    )
+
+    schedule_diffs_by_team = {}
+    for fixture in upcoming_fixtures:
+        h_id = int(fixture['team_h'])
+        a_id = int(fixture['team_a'])
+        h_att = float(att_by_team.get(h_id, 50.0))
+        h_def = float(def_by_team.get(h_id, 50.0))
+        a_att = float(att_by_team.get(a_id, 50.0))
+        a_def = float(def_by_team.get(a_id, 50.0))
+        h_att_diff = round(h_att - a_def, 1)
+        h_def_diff = round(h_def - a_att, 1)
+        a_att_diff = round(a_att - h_def, 1)
+        a_def_diff = round(a_def - h_att, 1)
+        schedule_diffs_by_team.setdefault(h_id, []).append((h_att_diff, h_def_diff))
+        schedule_diffs_by_team.setdefault(a_id, []).append((a_att_diff, a_def_diff))
+
+    raw_schedule_scores = []
+    for t_id in df_teams['team_id'].astype(int):
+        next_5 = schedule_diffs_by_team.get(t_id, [])[:5]
+        if next_5:
+            avg_att_diff = float(np.mean([d[0] for d in next_5]))
+            avg_def_diff = float(np.mean([d[1] for d in next_5]))
+            raw_schedule_scores.append((avg_att_diff + avg_def_diff) / 2.0)
+        else:
+            raw_schedule_scores.append(float('nan'))
+
+    schedule_score = min_max_scale(pd.Series(raw_schedule_scores, index=df_teams.index), invert=False)
     base_score = min_max_scale(df_teams['Official_Strength'])
     
-    # 20% Metrik Serangan, 20% Soliditas Pertahanan, 15% Efisiensi Poin Pemain Aktif, 30% Kekuatan Resmi Premier League, 15% Kemudahan Jadwal FDR
-    composite = (0.20 * att_score + 0.20 * def_score + 0.15 * pts_score + 0.30 * base_score + 0.15 * fdr_score).round(1)
+    # 20% Metrik Serangan, 20% Soliditas Pertahanan, 15% Efisiensi Poin Pemain Aktif, 30% Kekuatan Resmi Premier League, 15% Kemudahan Jadwal (Diff Attack & Diff Defense 5 Laga)
+    composite = (0.20 * att_score + 0.20 * def_score + 0.15 * pts_score + 0.30 * base_score + 0.15 * schedule_score).round(1)
     
     df_teams['Indeks Kekuatan'] = composite
-    df_teams['Skor Serangan'] = att_score.round(1)
-    df_teams['Skor Pertahanan'] = def_score.round(1)
-    df_teams['Kemudahan Jadwal (%)'] = fdr_score.round(1)
+    df_teams['Skor Serangan'] = att_score
+    df_teams['Skor Pertahanan'] = def_score
+    df_teams['Kemudahan Jadwal (%)'] = schedule_score.round(1)
     
     def assign_tier(score):
         if score >= 75:
